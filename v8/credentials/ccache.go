@@ -131,11 +131,8 @@ func parseHeader(r *reader, c *CCache) error {
 		}
 		h.fields = append(h.fields, f)
 	}
-	if r.err != nil {
-		return r.err
-	}
 	c.Header = h
-	return nil
+	return r.err
 }
 
 // Parse the Keytab bytes of a principal into a Keytab entry's principal.
@@ -153,10 +150,7 @@ func parsePrincipal(r *reader, c *CCache) (princ principal) {
 	princ.Realm = string(r.bytes(int(lenRealm)))
 	// Each component takes at least its 4 length bytes, so a count the
 	// remaining input cannot hold is a short read, not a loop to run.
-	if nc < 0 || nc > r.remaining()/4 {
-		r.fail()
-		return princ
-	}
+	nc = r.bound(nc, 4)
 	for i := 0; i < nc && r.err == nil; i++ {
 		l := r.int32()
 		princ.PrincipalName.NameString = append(princ.PrincipalName.NameString, string(r.bytes(int(l))))
@@ -189,24 +183,12 @@ func parseCredential(r *reader, c *CCache) (cred *Credential, err error) {
 	cred.TicketFlags.Bytes = r.bytes(4)
 	// An address takes at least 6 bytes and an authorization data entry at
 	// least 6: type (2) and length (4).
-	l := int(r.int32())
-	if r.err == nil && (l < 0 || l > r.remaining()/6) {
-		r.fail()
-	}
-	if r.err != nil {
-		return cred, r.err
-	}
+	l := r.bound(int(r.int32()), 6)
 	cred.Addresses = make([]types.HostAddress, l, l)
 	for i := range cred.Addresses {
 		cred.Addresses[i] = r.address()
 	}
-	l = int(r.int32())
-	if r.err == nil && (l < 0 || l > r.remaining()/6) {
-		r.fail()
-	}
-	if r.err != nil {
-		return cred, r.err
-	}
+	l = r.bound(int(r.int32()), 6)
 	cred.AuthData = make([]types.AuthorizationDataEntry, l, l)
 	for i := range cred.AuthData {
 		cred.AuthData[i] = r.authDataEntry()
@@ -292,8 +274,9 @@ func (h *headerField) valid() bool {
 var errShortCCache = errors.New("Invalid credential cache data. Unexpected end of data")
 
 // reader reads the fields of a credential cache from b at offset p, in byte
-// order e. The first failed read sets err; every read after it returns a zero
-// value, so the caller checks err once at the end of a group of reads.
+// order e. The first failed read sets err and is never overwritten; a failed
+// read returns a zero value and does not advance p, so the caller checks err
+// once at the end of a group of reads.
 type reader struct {
 	b   []byte
 	p   int
@@ -312,9 +295,6 @@ func (r *reader) fail() {
 // take returns the next n bytes, or nil and a recorded error if there are not
 // n of them (n negative included).
 func (r *reader) take(n int) []byte {
-	if r.err != nil {
-		return nil
-	}
 	if n < 0 || n > r.remaining() {
 		r.fail()
 		return nil
@@ -322,6 +302,17 @@ func (r *reader) take(n int) []byte {
 	s := r.b[r.p : r.p+n]
 	r.p += n
 	return s
+}
+
+// bound returns n, the count of items that each take at least min bytes, or 0
+// and a recorded error if n is negative or the data left cannot hold n of them.
+// It keeps a hostile count from sizing an allocation or a loop.
+func (r *reader) bound(n, min int) int {
+	if n < 0 || n > r.remaining()/min {
+		r.fail()
+		return 0
+	}
+	return n
 }
 
 func (r *reader) data() []byte {

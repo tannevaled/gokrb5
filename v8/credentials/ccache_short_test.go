@@ -2,7 +2,9 @@ package credentials
 
 import (
 	"encoding/hex"
+	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/jcmturner/gokrb5/v8/test/testdata"
@@ -35,9 +37,50 @@ func TestUnmarshalShortInput(t *testing.T) {
 		"realm cut inside its data": {5, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 5, 'A'},
 	} {
 		c := new(CCache)
-		if err := c.Unmarshal(b); err == nil {
-			t.Errorf("%s: Unmarshal returned no error", name)
+		if err := c.Unmarshal(b); !errors.Is(err, errShortCCache) {
+			t.Errorf("%s: Unmarshal returned %v, want the short-read error", name, err)
 		}
+	}
+}
+
+// A bad first byte and a bad version are refused with their own errors, also
+// when the rest of the data is a valid cache.
+func TestUnmarshalBadMagicAndVersion(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		at   int
+		val  byte
+		want string
+	}{
+		"first byte":   {0, 4, "First byte does not equal 5"},
+		"version zero": {1, 0, "not within 1 to 4"},
+		"version five": {1, 5, "not within 1 to 4"},
+	} {
+		b := ccacheTestBytes(t)
+		b[tc.at] = tc.val
+		err := new(CCache).Unmarshal(b)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: got %v, want an error containing %q", name, err, tc.want)
+		}
+	}
+	// A valid cache whose first byte is right parses.
+	if err := new(CCache).Unmarshal(ccacheTestBytes(t)); err != nil {
+		t.Errorf("valid cache: %v", err)
+	}
+}
+
+// A failed parse reports the short read, and its principal is not filled from
+// bytes after the failure.
+func TestUnmarshalFailureKeepsFirstError(t *testing.T) {
+	t.Parallel()
+	// realm length 9 overruns; a component of length 1 follows.
+	b := []byte{5, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 9, 0, 0, 0, 1, 'x'}
+	c := new(CCache)
+	if err := c.Unmarshal(b); !errors.Is(err, errShortCCache) {
+		t.Fatalf("got %v, want the short-read error", err)
+	}
+	if len(c.DefaultPrincipal.PrincipalName.NameString) != 0 {
+		t.Errorf("components read after a failed realm: %v", c.DefaultPrincipal.PrincipalName.NameString)
 	}
 }
 
