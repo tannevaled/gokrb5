@@ -73,119 +73,147 @@ func LoadCCache(cpath string) (*CCache, error) {
 
 // Unmarshal a byte slice of credential cache data into CCache type.
 func (c *CCache) Unmarshal(b []byte) error {
-	p := 0
+	// Every read below goes through r, which records the first short read
+	// and returns zero values after it, so a truncated or hostile input is
+	// reported as an error instead of an out-of-range panic.
+	r := &reader{b: b, e: binary.BigEndian}
 	//The first byte of the file always has the value 5
-	if int8(b[p]) != 5 {
+	if first := r.int8(); r.err == nil && first != 5 {
 		return errors.New("Invalid credential cache data. First byte does not equal 5")
 	}
-	p++
 	//Get credential cache version
 	//The second byte contains the version number (1 to 4)
-	c.Version = b[p]
+	c.Version = uint8(r.int8())
+	if r.err != nil {
+		return r.err
+	}
 	if c.Version < 1 || c.Version > 4 {
 		return errors.New("Invalid credential cache data. Keytab version is not within 1 to 4")
 	}
-	p++
 	//Version 1 or 2 of the file format uses native byte order for integer representations. Versions 3 & 4 always uses big-endian byte order
-	var endian binary.ByteOrder
-	endian = binary.BigEndian
+	r.e = binary.BigEndian
 	if (c.Version == 1 || c.Version == 2) && isNativeEndianLittle() {
-		endian = binary.LittleEndian
+		r.e = binary.LittleEndian
 	}
 	if c.Version == 4 {
-		err := parseHeader(b, &p, c, &endian)
+		err := parseHeader(r, c)
 		if err != nil {
 			return err
 		}
 	}
-	c.DefaultPrincipal = parsePrincipal(b, &p, c, &endian)
-	for p < len(b) {
-		cred, err := parseCredential(b, &p, c, &endian)
+	c.DefaultPrincipal = parsePrincipal(r, c)
+	for r.err == nil && r.p < len(b) {
+		cred, err := parseCredential(r, c)
 		if err != nil {
 			return err
 		}
 		c.Credentials = append(c.Credentials, cred)
 	}
-	return nil
+	return r.err
 }
 
-func parseHeader(b []byte, p *int, c *CCache, e *binary.ByteOrder) error {
+func parseHeader(r *reader, c *CCache) error {
 	if c.Version != 4 {
 		return errors.New("Credentials cache version is not 4 so there is no header to parse.")
 	}
 	h := header{}
-	h.length = uint16(readInt16(b, p, e))
-	for *p <= int(h.length) {
+	h.length = uint16(r.int16())
+	for r.err == nil && r.p <= int(h.length) {
 		f := headerField{}
-		f.tag = uint16(readInt16(b, p, e))
-		f.length = uint16(readInt16(b, p, e))
-		f.value = b[*p : *p+int(f.length)]
-		*p += int(f.length)
+		f.tag = uint16(r.int16())
+		f.length = uint16(r.int16())
+		f.value = r.bytes(int(f.length))
+		if r.err != nil {
+			return r.err
+		}
 		if !f.valid() {
 			return errors.New("Invalid credential cache header found")
 		}
 		h.fields = append(h.fields, f)
+	}
+	if r.err != nil {
+		return r.err
 	}
 	c.Header = h
 	return nil
 }
 
 // Parse the Keytab bytes of a principal into a Keytab entry's principal.
-func parsePrincipal(b []byte, p *int, c *CCache, e *binary.ByteOrder) (princ principal) {
+func parsePrincipal(r *reader, c *CCache) (princ principal) {
 	if c.Version != 1 {
 		//Name Type is omitted in version 1
-		princ.PrincipalName.NameType = readInt32(b, p, e)
+		princ.PrincipalName.NameType = r.int32()
 	}
-	nc := int(readInt32(b, p, e))
+	nc := int(r.int32())
 	if c.Version == 1 {
 		//In version 1 the number of components includes the realm. Minus 1 to make consistent with version 2
 		nc--
 	}
-	lenRealm := readInt32(b, p, e)
-	princ.Realm = string(readBytes(b, p, int(lenRealm), e))
-	for i := 0; i < nc; i++ {
-		l := readInt32(b, p, e)
-		princ.PrincipalName.NameString = append(princ.PrincipalName.NameString, string(readBytes(b, p, int(l), e)))
+	lenRealm := r.int32()
+	princ.Realm = string(r.bytes(int(lenRealm)))
+	// Each component takes at least its 4 length bytes, so a count the
+	// remaining input cannot hold is a short read, not a loop to run.
+	if nc < 0 || nc > r.remaining()/4 {
+		r.fail()
+		return princ
+	}
+	for i := 0; i < nc && r.err == nil; i++ {
+		l := r.int32()
+		princ.PrincipalName.NameString = append(princ.PrincipalName.NameString, string(r.bytes(int(l))))
 	}
 	return princ
 }
 
-func parseCredential(b []byte, p *int, c *CCache, e *binary.ByteOrder) (cred *Credential, err error) {
+func parseCredential(r *reader, c *CCache) (cred *Credential, err error) {
 	cred = new(Credential)
-	cred.Client = parsePrincipal(b, p, c, e)
-	cred.Server = parsePrincipal(b, p, c, e)
+	cred.Client = parsePrincipal(r, c)
+	cred.Server = parsePrincipal(r, c)
 	key := types.EncryptionKey{}
-	key.KeyType = int32(readInt16(b, p, e))
+	key.KeyType = int32(r.int16())
 	if c.Version == 3 {
 		//repeated twice in version 3
-		key.KeyType = int32(readInt16(b, p, e))
+		key.KeyType = int32(r.int16())
 	}
-	key.KeyValue = readData(b, p, e)
+	key.KeyValue = r.data()
 	cred.Key = key
-	cred.AuthTime = readTimestamp(b, p, e)
-	cred.StartTime = readTimestamp(b, p, e)
-	cred.EndTime = readTimestamp(b, p, e)
-	cred.RenewTill = readTimestamp(b, p, e)
-	if ik := readInt8(b, p, e); ik == 0 {
+	cred.AuthTime = r.timestamp()
+	cred.StartTime = r.timestamp()
+	cred.EndTime = r.timestamp()
+	cred.RenewTill = r.timestamp()
+	if ik := r.int8(); ik == 0 {
 		cred.IsSKey = false
 	} else {
 		cred.IsSKey = true
 	}
 	cred.TicketFlags = types.NewKrbFlags()
-	cred.TicketFlags.Bytes = readBytes(b, p, 4, e)
-	l := int(readInt32(b, p, e))
+	cred.TicketFlags.Bytes = r.bytes(4)
+	// An address takes at least 6 bytes and an authorization data entry at
+	// least 6: type (2) and length (4).
+	l := int(r.int32())
+	if r.err == nil && (l < 0 || l > r.remaining()/6) {
+		r.fail()
+	}
+	if r.err != nil {
+		return cred, r.err
+	}
 	cred.Addresses = make([]types.HostAddress, l, l)
 	for i := range cred.Addresses {
-		cred.Addresses[i] = readAddress(b, p, e)
+		cred.Addresses[i] = r.address()
 	}
-	l = int(readInt32(b, p, e))
+	l = int(r.int32())
+	if r.err == nil && (l < 0 || l > r.remaining()/6) {
+		r.fail()
+	}
+	if r.err != nil {
+		return cred, r.err
+	}
 	cred.AuthData = make([]types.AuthorizationDataEntry, l, l)
 	for i := range cred.AuthData {
-		cred.AuthData[i] = readAuthDataEntry(b, p, e)
+		cred.AuthData[i] = r.authDataEntry()
 	}
-	cred.Ticket = readData(b, p, e)
-	cred.SecondTicket = readData(b, p, e)
-	return
+	cred.Ticket = r.data()
+	cred.SecondTicket = r.data()
+	return cred, r.err
 }
 
 // GetClientPrincipalName returns a PrincipalName type for the client the credentials cache is for.
@@ -259,60 +287,96 @@ func (h *headerField) valid() bool {
 	return false
 }
 
-func readData(b []byte, p *int, e *binary.ByteOrder) []byte {
-	l := readInt32(b, p, e)
-	return readBytes(b, p, int(l), e)
+// errShortCCache is the error of any read past the end of the credential
+// cache data, and of any length or count field that the data cannot hold.
+var errShortCCache = errors.New("Invalid credential cache data. Unexpected end of data")
+
+// reader reads the fields of a credential cache from b at offset p, in byte
+// order e. The first failed read sets err; every read after it returns a zero
+// value, so the caller checks err once at the end of a group of reads.
+type reader struct {
+	b   []byte
+	p   int
+	e   binary.ByteOrder
+	err error
 }
 
-func readAddress(b []byte, p *int, e *binary.ByteOrder) types.HostAddress {
+func (r *reader) remaining() int { return len(r.b) - r.p }
+
+func (r *reader) fail() {
+	if r.err == nil {
+		r.err = errShortCCache
+	}
+}
+
+// take returns the next n bytes, or nil and a recorded error if there are not
+// n of them (n negative included).
+func (r *reader) take(n int) []byte {
+	if r.err != nil {
+		return nil
+	}
+	if n < 0 || n > r.remaining() {
+		r.fail()
+		return nil
+	}
+	s := r.b[r.p : r.p+n]
+	r.p += n
+	return s
+}
+
+func (r *reader) data() []byte {
+	l := r.int32()
+	return r.bytes(int(l))
+}
+
+func (r *reader) address() types.HostAddress {
 	a := types.HostAddress{}
-	a.AddrType = int32(readInt16(b, p, e))
-	a.Address = readData(b, p, e)
+	a.AddrType = int32(r.int16())
+	a.Address = r.data()
 	return a
 }
 
-func readAuthDataEntry(b []byte, p *int, e *binary.ByteOrder) types.AuthorizationDataEntry {
+func (r *reader) authDataEntry() types.AuthorizationDataEntry {
 	a := types.AuthorizationDataEntry{}
-	a.ADType = int32(readInt16(b, p, e))
-	a.ADData = readData(b, p, e)
+	a.ADType = int32(r.int16())
+	a.ADData = r.data()
 	return a
 }
 
 // Read bytes representing a timestamp.
-func readTimestamp(b []byte, p *int, e *binary.ByteOrder) time.Time {
-	return time.Unix(int64(readInt32(b, p, e)), 0)
+func (r *reader) timestamp() time.Time {
+	return time.Unix(int64(r.int32()), 0)
 }
 
 // Read bytes representing an eight bit integer.
-func readInt8(b []byte, p *int, e *binary.ByteOrder) (i int8) {
-	buf := bytes.NewBuffer(b[*p : *p+1])
-	binary.Read(buf, *e, &i)
-	*p++
+func (r *reader) int8() (i int8) {
+	if s := r.take(1); s != nil {
+		binary.Read(bytes.NewBuffer(s), r.e, &i)
+	}
 	return
 }
 
 // Read bytes representing a sixteen bit integer.
-func readInt16(b []byte, p *int, e *binary.ByteOrder) (i int16) {
-	buf := bytes.NewBuffer(b[*p : *p+2])
-	binary.Read(buf, *e, &i)
-	*p += 2
+func (r *reader) int16() (i int16) {
+	if s := r.take(2); s != nil {
+		binary.Read(bytes.NewBuffer(s), r.e, &i)
+	}
 	return
 }
 
 // Read bytes representing a thirty two bit integer.
-func readInt32(b []byte, p *int, e *binary.ByteOrder) (i int32) {
-	buf := bytes.NewBuffer(b[*p : *p+4])
-	binary.Read(buf, *e, &i)
-	*p += 4
+func (r *reader) int32() (i int32) {
+	if s := r.take(4); s != nil {
+		binary.Read(bytes.NewBuffer(s), r.e, &i)
+	}
 	return
 }
 
-func readBytes(b []byte, p *int, s int, e *binary.ByteOrder) []byte {
-	buf := bytes.NewBuffer(b[*p : *p+s])
-	r := make([]byte, s)
-	binary.Read(buf, *e, &r)
-	*p += s
-	return r
+func (r *reader) bytes(n int) []byte {
+	s := r.take(n)
+	out := make([]byte, len(s))
+	copy(out, s)
+	return out
 }
 
 func isNativeEndianLittle() bool {
