@@ -1,6 +1,7 @@
 package credentials
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"os"
@@ -127,5 +128,39 @@ func TestLoadCCacheEmptyFile(t *testing.T) {
 	}
 	if _, err := LoadCCache(f); err == nil {
 		t.Fatal("LoadCCache of an empty file returned no error")
+	}
+}
+
+// take and bound accept exactly the sizes the data can hold and refuse the
+// next one, a negative size included.
+func TestReaderTakeAndBoundLimits(t *testing.T) {
+	t.Parallel()
+	data := []byte{1, 2, 3, 4, 5, 6}
+	for _, tc := range []struct {
+		n  int
+		ok bool
+	}{{-1, false}, {0, true}, {6, true}, {7, false}} {
+		r := &reader{b: data, e: binary.BigEndian}
+		s := r.take(tc.n)
+		if (r.err == nil) != tc.ok {
+			t.Errorf("take(%d): err = %v, want ok=%v", tc.n, r.err, tc.ok)
+		}
+		if tc.ok && len(s) != tc.n {
+			t.Errorf("take(%d) returned %d bytes", tc.n, len(s))
+		}
+		if !tc.ok && (s != nil || r.p != 0) {
+			t.Errorf("take(%d) failed but returned %v and moved to %d", tc.n, s, r.p)
+		}
+	}
+	// 6 bytes hold 3 items of 2 bytes, not 4.
+	for _, tc := range []struct{ n, want int }{{-1, 0}, {0, 0}, {3, 3}, {4, 0}} {
+		r := &reader{b: data, e: binary.BigEndian}
+		got := r.bound(tc.n, 2)
+		if got != tc.want {
+			t.Errorf("bound(%d, 2) = %d, want %d", tc.n, got, tc.want)
+		}
+		if failed := r.err != nil; failed != (tc.n < 0 || tc.n > 3) {
+			t.Errorf("bound(%d, 2): err = %v", tc.n, r.err)
+		}
 	}
 }
